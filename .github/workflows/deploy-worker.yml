@@ -1,0 +1,107 @@
+name: Desplegar Worker a produccion
+
+# Cloudflare NO observa este repositorio. Vercel si: cada push a main dispara
+# un build del frontend solo. El Worker, en cambio, unicamente se actualiza si
+# alguien corre `wrangler deploy` a mano desde su maquina.
+#
+# Ese hueco es como produccion termino nueve meses por detras del repo, con los
+# arreglos de seguridad de 511b6de (2026-06-22) escritos pero sin desplegar.
+# Este workflow cierra el hueco.
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'worker/**'
+      - '.github/workflows/deploy-worker.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+# Dos pushes seguidos no despliegan a la vez. No se cancela el que ya corre:
+# abortar un deploy a la mitad deja el Worker en un estado peor que esperar.
+concurrency:
+  group: deploy-worker-produccion
+  cancel-in-progress: false
+
+env:
+  # Fijada a proposito. Sin version, npx baja la ultima cada vez y el CI deja
+  # de ser reproducible: en una sola sesion local paso de 4.155.0 a 4.160.1.
+  WRANGLER_VERSION: '4.160.1'
+  WORKER_URL: 'https://splitbill-worker.jcbuitrago99.workers.dev'
+  ALLOWED_ORIGIN: 'https://split-pay-ochre.vercel.app'
+
+jobs:
+  desplegar:
+    name: Desplegar y verificar
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Clonar el repositorio
+        uses: actions/checkout@v4
+
+      - name: Preparar Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
+      # --env="" apunta al nivel superior de wrangler.toml, que es produccion.
+      # Sin el flag el deploy funciona igual, pero wrangler avisa que el destino
+      # es ambiguo. Aqui se deja explicito: desplegar a produccion es una
+      # eleccion, no algo en lo que se cae por omision.
+      - name: Desplegar el Worker
+        working-directory: worker
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+        run: npx --yes wrangler@${{ env.WRANGLER_VERSION }} deploy --env=""
+
+      # Las tres peticiones se cortan dentro del Worker ANTES de llamar a
+      # Anthropic, asi que verificar no cuesta un solo token. Solo la tercera
+      # consume cupo del rate limit (1 de 20 por hora).
+      - name: Verificar que el Worker quedo vivo
+        run: |
+          set -euo pipefail
+
+          # Dar un margen a que el deploy se propague por el edge.
+          sleep 5
+
+          comprobar() {
+            local descripcion="$1" esperado="$2" recibido="$3"
+            if [ "$recibido" = "$esperado" ]; then
+              echo "  OK   $descripcion (HTTP $recibido)"
+            else
+              echo "  FALLA $descripcion: esperaba HTTP $esperado, recibi $recibido"
+              exit 1
+            fi
+          }
+
+          codigo=$(curl -sS -o /dev/null -w '%{http_code}' \
+            -X OPTIONS "$WORKER_URL/scan" \
+            -H "Origin: $ALLOWED_ORIGIN")
+          comprobar "Preflight desde el origen permitido" 204 "$codigo"
+
+          # La prueba que mas importa: confirma que el Worker NO refleja el
+          # Origin del request, que era una de las vulnerabilidades de 511b6de.
+          codigo=$(curl -sS -o /dev/null -w '%{http_code}' \
+            -X POST "$WORKER_URL/scan" \
+            -H 'Origin: https://origen-no-permitido.example' \
+            -H 'Content-Type: application/json' \
+            -d '{}')
+          comprobar "POST desde un origen ajeno se rechaza" 403 "$codigo"
+
+          codigo=$(curl -sS -o /dev/null -w '%{http_code}' \
+            -X POST "$WORKER_URL/scan" \
+            -H "Origin: $ALLOWED_ORIGIN" \
+            -H 'Content-Type: application/json' \
+            -d '{}')
+          comprobar "POST valido sin imagen valida el cuerpo" 400 "$codigo"
+
+          echo
+          echo "Worker desplegado y respondiendo correctamente."
+
+      # El OCR en si NO se verifica aqui: probarlo gastaria tokens de Anthropic
+      # en cada push. Eso se prueba escaneando una factura real.
+      - name: Recordatorio
+        run: echo "Falta probar un escaneo real. Si algo sale mal, rollback con 'npx wrangler rollback' desde worker/."

@@ -248,11 +248,15 @@ export default function Step1Entry() {
         />
       )}
 
+      {/* Sin capture="environment" A PROPÓSITO. Ese atributo abre la cámara de una
+          vez, pero al hacerlo SUPRIME la opción de galería: el usuario que ya tomó
+          la foto fuera de la app se queda sin forma de subirla. Sin el atributo, el
+          móvil ofrece las dos (tomar foto / fototeca), que es justo lo que promete
+          el texto del botón. No volver a añadirlo. */}
       <input
         ref={fileInputRef}
         type="file"
         accept="image/*"
-        capture="environment"
         onChange={handleFileChange}
         className="hidden"
       />
